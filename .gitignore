@@ -1,0 +1,46 @@
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual environment
+.venv/
+venv/
+openai-sdk/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Logs
+*.log
+
+# Generated files
+*.pdf
+*.tmp
+temp/
+generated/
+reports/
+
+# Local database
+*.db
+*.sqlite3
+
+# IDE
+.vscode/
+.idea/
+
+# AWS
+.aws/
+
+# Docker
+.docker/
+
+

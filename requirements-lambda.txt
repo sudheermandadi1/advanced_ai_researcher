@@ -1,0 +1,11 @@
+openai-agents[sqlalchemy]==0.24.0
+fastapi
+pydantic
+email-validator
+python-dotenv
+reportlab
+SQLAlchemy[asyncio]>=2.0,<2.1
+asyncpg
+requests
+mangum
+boto3

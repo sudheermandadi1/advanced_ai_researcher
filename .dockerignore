@@ -1,0 +1,16 @@
+
+.git/
+.github/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+
+.env
+.env.*
+.streamlit/secrets.toml
+
+frontend/
+deployment.zip
+*.pyc
