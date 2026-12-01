@@ -1,5 +1,5 @@
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any
 
 from sqlalchemy import (
@@ -10,6 +10,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     select,
+    update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import (
@@ -94,7 +95,7 @@ class ResearchJob(Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "idempotency_key",
+                "idempotency_key",
             name="uq_research_jobs_idempotency",
         ),
     )
@@ -141,6 +142,11 @@ class ResearchJob(Base):
         default=0,
     )
 
+    worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    fencing_token: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utcnow,
@@ -153,6 +159,32 @@ class ResearchJob(Base):
         onupdate=utcnow,
         nullable=False,
     )
+
+
+class OutboxEvent(Base):
+    __tablename__ = "outbox_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("research_jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False, default="dispatch_job")
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+def add_outbox_event(db, job: ResearchJob):
+    db.add(OutboxEvent(
+        job_id=job.id,
+        event_type="dispatch_job",
+        payload={"job_id": job.id},
+        status="pending",
+        available_at=utcnow(),
+    ))
 
 
 class ChatMessage(Base):
@@ -238,6 +270,8 @@ async def create_workflow_and_job(
             )
 
             db.add_all([job, message])
+            await db.flush()
+            add_outbox_event(db, job)
 
             await db.commit()
             await db.refresh(job)
@@ -433,6 +467,8 @@ async def create_action_job(
             workflow.error_message = None
 
             db.add(job)
+            await db.flush()
+            add_outbox_event(db, job)
 
             db.add(
                 ChatMessage(
@@ -469,6 +505,8 @@ async def enqueue_job(
             )
 
             db.add(job)
+            await db.flush()
+            add_outbox_event(db, job)
 
             await db.commit()
             await db.refresh(job)
@@ -480,71 +518,99 @@ async def enqueue_job(
             raise
 
 
-async def claim_job(job_id: int):
+async def claim_job(job_id: int, worker_id: str | None = None):
+    worker_id = worker_id or "worker-legacy"
+    now = utcnow()
+    lease_seconds = getattr(settings, "job_lease_seconds", 120)
     async with SessionLocal() as db:
-        try:
+        async with db.begin():
             result = await db.execute(
-                select(ResearchJob)
-                .where(
-                    ResearchJob.id == job_id,
-                    ResearchJob.status == "queued",
-                )
-                .with_for_update(skip_locked=True)
+                select(ResearchJob).where(
+                    ResearchJob.id == job_id, ResearchJob.status == "queued"
+                ).with_for_update(skip_locked=True)
             )
-
             job = result.scalar_one_or_none()
-
             if job is None:
                 return None
-
             job.status = "running"
             job.attempts += 1
-
-            await db.commit()
-            await db.refresh(job)
-
-            return job
-
-        except Exception:
-            await db.rollback()
-            raise
+            job.fencing_token += 1
+            job.worker_id = worker_id
+            job.heartbeat_at = now
+            job.lease_expires_at = now + timedelta(seconds=lease_seconds)
+        await db.refresh(job)
+        return job
 
 
-async def finish_job(
-    job_id: int,
-    status: str,
-):
+async def heartbeat_job(job_id: int, worker_id: str, fencing_token: int) -> bool:
+    now = utcnow()
+    lease_seconds = getattr(settings, "job_lease_seconds", 120)
     async with SessionLocal() as db:
-        try:
-            job = await db.get(
-                ResearchJob,
-                job_id,
-            )
-
-            if job:
-                job.status = status
-                await db.commit()
-
-        except Exception:
-            await db.rollback()
-            raise
+        result = await db.execute(update(ResearchJob).where(
+            ResearchJob.id == job_id, ResearchJob.status == "running",
+            ResearchJob.worker_id == worker_id, ResearchJob.fencing_token == fencing_token,
+            ResearchJob.lease_expires_at > now,
+        ).values(heartbeat_at=now, lease_expires_at=now + timedelta(seconds=lease_seconds), updated_at=now))
+        await db.commit()
+        return result.rowcount == 1
 
 
-async def retry_job(job_id: int):
+async def update_workflow_for_claim(job_id: int, session_id: str, worker_id: str, fencing_token: int, status: str, workflow_json=None, error_message=None, assistant_message=None) -> bool:
     async with SessionLocal() as db:
-        try:
-            job = await db.get(
-                ResearchJob,
-                job_id,
-            )
+        async with db.begin():
+            owned = await db.execute(select(ResearchJob.id).where(
+                ResearchJob.id == job_id, ResearchJob.status == "running",
+                ResearchJob.worker_id == worker_id, ResearchJob.fencing_token == fencing_token,
+                ResearchJob.lease_expires_at > utcnow(),
+            ).with_for_update())
+            if owned.scalar_one_or_none() is None:
+                return False
+            workflow = await db.get(ResearchWorkflow, session_id)
+            if workflow is None:
+                return False
+            workflow.status = status
+            workflow.error_message = error_message
+            if workflow_json is not None:
+                workflow.workflow_json = workflow_json
+            if assistant_message:
+                db.add(ChatMessage(session_id=session_id, role="assistant", content=assistant_message))
+        return True
 
-            if job:
-                job.status = "queued"
-                await db.commit()
 
-        except Exception:
-            await db.rollback()
-            raise
+async def finish_job(job_id: int, status: str, worker_id: str, fencing_token: int) -> bool:
+    now = utcnow()
+    async with SessionLocal() as db:
+        conditions = [
+            ResearchJob.id == job_id, ResearchJob.status == "running",
+            ResearchJob.worker_id == worker_id,
+            ResearchJob.fencing_token == fencing_token,
+            ResearchJob.lease_expires_at > now,
+        ]
+        result = await db.execute(update(ResearchJob).where(*conditions).values(
+            status=status, worker_id=None, lease_expires_at=None, heartbeat_at=None, updated_at=now
+        ))
+        await db.commit()
+        return result.rowcount == 1
+
+
+async def retry_job(job_id: int, worker_id: str, fencing_token: int) -> bool:
+    now = utcnow()
+    async with SessionLocal() as db:
+        async with db.begin():
+            conditions = [
+                ResearchJob.id == job_id, ResearchJob.status == "running",
+                ResearchJob.worker_id == worker_id,
+                ResearchJob.fencing_token == fencing_token,
+                ResearchJob.lease_expires_at > now,
+            ]
+            result = await db.execute(update(ResearchJob).where(*conditions).values(
+                status="queued", worker_id=None, lease_expires_at=None, heartbeat_at=None, updated_at=now
+            ).returning(ResearchJob.id))
+            if result.scalar_one_or_none() is None:
+                return False
+            job = await db.get(ResearchJob, job_id)
+            if job and job.job_type != "email": add_outbox_event(db, job)
+        return True
 
 
 async def create_email_job(
@@ -630,6 +696,8 @@ async def create_email_job(
             workflow.error_message = None
 
             db.add(job)
+            await db.flush()
+            add_outbox_event(db, job)
 
             db.add(
                 ChatMessage(
@@ -650,3 +718,107 @@ async def create_email_job(
         except Exception:
             await db.rollback()
             raise
+
+
+async def transition_claimed_job(
+    job_id: int, session_id: str, worker_id: str, fencing_token: int,
+    job_status: str, workflow_status: str, workflow_json=None,
+    error_message=None, assistant_message=None, enqueue_again: bool = False,
+) -> bool:
+    """Atomically persist workflow state, job state, and optional retry outbox."""
+    now = utcnow()
+    async with SessionLocal() as db:
+        async with db.begin():
+            result = await db.execute(select(ResearchJob).where(
+                ResearchJob.id == job_id, ResearchJob.status == "running",
+                ResearchJob.worker_id == worker_id, ResearchJob.fencing_token == fencing_token,
+                ResearchJob.lease_expires_at > now,
+            ).with_for_update())
+            job = result.scalar_one_or_none()
+            if job is None:
+                return False
+            workflow = await db.get(ResearchWorkflow, session_id)
+            if workflow is None:
+                return False
+            workflow.status = workflow_status
+            workflow.error_message = error_message
+            if workflow_json is not None:
+                workflow.workflow_json = workflow_json
+            if assistant_message:
+                db.add(ChatMessage(session_id=session_id, role="assistant", content=assistant_message))
+            job.status = job_status
+            job.worker_id = None
+            job.lease_expires_at = None
+            job.heartbeat_at = None
+            job.updated_at = now
+            if enqueue_again:
+                if job.job_type == "email":
+                    raise ValueError("Email jobs must never be automatically requeued.")
+                add_outbox_event(db, job)
+        return True
+
+
+async def recover_expired_jobs() -> dict[str, int]:
+    now = utcnow()
+    recovered = failed = email_uncertain = 0
+    async with SessionLocal() as db:
+        async with db.begin():
+            result = await db.execute(select(ResearchJob).where(
+                ResearchJob.status == "running", ResearchJob.lease_expires_at.is_not(None),
+                ResearchJob.lease_expires_at <= now,
+            ).with_for_update(skip_locked=True))
+            for job in result.scalars().all():
+                workflow = await db.get(ResearchWorkflow, job.session_id)
+                job.worker_id = None; job.lease_expires_at = None; job.heartbeat_at = None
+                if job.job_type == "email":
+                    job.status = "failed"; email_uncertain += 1
+                    if workflow:
+                        workflow.status = "failed"
+                        workflow.error_message = "Email delivery outcome is uncertain; automatic retry was prevented."
+                        db.add(ChatMessage(session_id=job.session_id, role="assistant", content="Email delivery could not be confirmed. Please check the recipient inbox before requesting another delivery."))
+                elif job.attempts < getattr(settings, "max_job_attempts", 3):
+                    job.status = "queued"; recovered += 1
+                    add_outbox_event(db, job)
+                    if workflow: workflow.status = "queued"
+                else:
+                    job.status = "failed"; failed += 1
+                    if workflow:
+                        workflow.status = "failed"
+                        workflow.error_message = "Research job lease expired after maximum attempts."
+                        db.add(ChatMessage(session_id=job.session_id, role="assistant", content="The research workflow failed after multiple attempts. Please try again."))
+        return {"recovered": recovered, "failed": failed, "email_uncertain": email_uncertain}
+
+
+async def claim_outbox_batch(limit: int = 50):
+    now = utcnow(); lock_seconds = 60
+    async with SessionLocal() as db:
+        async with db.begin():
+            result = await db.execute(select(OutboxEvent).where(
+                OutboxEvent.status == "pending", OutboxEvent.available_at <= now,
+                (OutboxEvent.locked_until.is_(None) | (OutboxEvent.locked_until <= now)),
+            ).order_by(OutboxEvent.id).limit(limit).with_for_update(skip_locked=True))
+            events = list(result.scalars().all())
+            for event in events:
+                event.locked_until = now + timedelta(seconds=lock_seconds)
+                event.attempts += 1
+            return [(event.id, event.payload) for event in events]
+
+
+async def mark_outbox_published(event_id: int):
+    async with SessionLocal() as db:
+        await db.execute(update(OutboxEvent).where(OutboxEvent.id == event_id).values(
+            status="published", published_at=utcnow(), locked_until=None, last_error=None
+        ))
+        await db.commit()
+
+
+async def mark_outbox_failed(event_id: int, error: str):
+    async with SessionLocal() as db:
+        async with db.begin():
+            event = await db.get(OutboxEvent, event_id)
+            if event is None: return
+            delay = min(300, 2 ** min(event.attempts, 8))
+            event.status = "pending"
+            event.available_at = utcnow() + timedelta(seconds=delay)
+            event.locked_until = None
+            event.last_error = error[:2000]

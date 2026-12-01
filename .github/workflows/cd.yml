@@ -1,0 +1,227 @@
+
+name: CD - Deploy to AWS Lambda
+
+on:
+  workflow_run:
+    workflows:
+      - "CI - Automated Tests"
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: production-lambda-deployment
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+
+jobs:
+  deploy:
+    name: Build and Deploy
+    if: >-
+      ${{
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      }}
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Validate deployment configuration
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          API_LAMBDA_FUNCTION: ${{ vars.API_LAMBDA_FUNCTION }}
+          WORKER_LAMBDA_FUNCTION: ${{ vars.WORKER_LAMBDA_FUNCTION }}
+          RECOVERY_LAMBDA_FUNCTION: ${{ vars.RECOVERY_LAMBDA_FUNCTION }}
+          AWS_DEPLOY_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+
+          for variable in \
+            AWS_REGION \
+            ECR_REPOSITORY \
+            API_LAMBDA_FUNCTION \
+            WORKER_LAMBDA_FUNCTION \
+            RECOVERY_LAMBDA_FUNCTION \
+            AWS_DEPLOY_ROLE_ARN
+          do
+            if [ -z "${!variable}" ]; then
+              echo "ERROR: Missing GitHub variable or secret: $variable"
+              exit 1
+            fi
+          done
+
+          echo "Deployment configuration validated."
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_URI="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+          echo "Building image: $IMAGE_URI"
+
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --file Dockerfile \
+            --tag "$IMAGE_URI" \
+            --push \
+            .
+
+          echo "Docker image pushed successfully."
+
+      - name: Deploy API Lambda
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}
+          FUNCTION_NAME: ${{ vars.API_LAMBDA_FUNCTION }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_URI="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+          aws lambda update-function-code \
+            --function-name "$FUNCTION_NAME" \
+            --image-uri "$IMAGE_URI"
+
+          aws lambda wait function-updated \
+            --function-name "$FUNCTION_NAME"
+
+          echo "API Lambda deployment completed."
+
+      - name: Deploy Worker Lambda
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}
+          FUNCTION_NAME: ${{ vars.WORKER_LAMBDA_FUNCTION }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_URI="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+          aws lambda update-function-code \
+            --function-name "$FUNCTION_NAME" \
+            --image-uri "$IMAGE_URI"
+
+          aws lambda wait function-updated \
+            --function-name "$FUNCTION_NAME"
+
+          echo "Worker Lambda deployment completed."
+
+      - name: Deploy Recovery Lambda
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}
+          FUNCTION_NAME: ${{ vars.RECOVERY_LAMBDA_FUNCTION }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_URI="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+          aws lambda update-function-code \
+            --function-name "$FUNCTION_NAME" \
+            --image-uri "$IMAGE_URI"
+
+          aws lambda wait function-updated \
+            --function-name "$FUNCTION_NAME"
+
+          echo "Recovery Lambda deployment completed."
+
+      - name: Verify Lambda deployments
+        env:
+          API_FUNCTION: ${{ vars.API_LAMBDA_FUNCTION }}
+          WORKER_FUNCTION: ${{ vars.WORKER_LAMBDA_FUNCTION }}
+          RECOVERY_FUNCTION: ${{ vars.RECOVERY_LAMBDA_FUNCTION }}
+        run: |
+          set -euo pipefail
+
+          for FUNCTION_NAME in \
+            "$API_FUNCTION" \
+            "$WORKER_FUNCTION" \
+            "$RECOVERY_FUNCTION"
+          do
+            echo "Checking $FUNCTION_NAME"
+
+            CONFIG=$(aws lambda get-function-configuration \
+              --function-name "$FUNCTION_NAME" \
+              --query '[State,LastUpdateStatus,PackageType]' \
+              --output text)
+
+            read -r STATE UPDATE_STATUS PACKAGE_TYPE <<< "$CONFIG"
+
+            echo "State: $STATE"
+            echo "Update status: $UPDATE_STATUS"
+            echo "Package type: $PACKAGE_TYPE"
+
+            if [ "$STATE" != "Active" ]; then
+              echo "ERROR: $FUNCTION_NAME is not Active."
+              exit 1
+            fi
+
+            if [ "$UPDATE_STATUS" != "Successful" ]; then
+              echo "ERROR: $FUNCTION_NAME update was not successful."
+              exit 1
+            fi
+
+            if [ "$PACKAGE_TYPE" != "Image" ]; then
+              echo "ERROR: $FUNCTION_NAME is not configured as an image."
+              exit 1
+            fi
+
+            echo "$FUNCTION_NAME deployment verified."
+          done
+
+          RECOVERY_COMMAND=$(aws lambda get-function-configuration \
+            --function-name "$RECOVERY_FUNCTION" \
+            --query 'ImageConfigResponse.ImageConfig.Command' \
+            --output text)
+
+          echo "Recovery Lambda command: $RECOVERY_COMMAND"
+
+          if [ "$RECOVERY_COMMAND" != "backend.recovery.lambda_handler" ]; then
+            echo "ERROR: Recovery Lambda handler command is incorrect."
+            exit 1
+          fi
+
+          echo "Recovery Lambda handler verified."
+
+      - name: Deployment summary
+        env:
+          IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          echo "Deployment completed successfully."
+          echo "Commit: $IMAGE_TAG"
+          echo "Image: $ECR_REPOSITORY:$IMAGE_TAG"
+          echo "Region: $AWS_REGION"
+          echo "Deployed: API, Worker and Recovery Lambdas"

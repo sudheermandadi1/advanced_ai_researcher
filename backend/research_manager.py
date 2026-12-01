@@ -101,7 +101,7 @@ async def execute_approved_search(
     if not isinstance(search_result, SearchResult):
         search_result = SearchResult.model_validate(
             search_result
-        )
+        )  
 
     if search_result.search_id != search_id:
         raise ValueError(

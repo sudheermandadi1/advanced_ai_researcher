@@ -1,9 +1,4 @@
 
-import asyncio
-import json
-
-import boto3
-
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from mangum import Mangum
@@ -31,15 +26,6 @@ from backend.schemas import (
 )
 
 
-sqs = (
-    boto3.client(
-        "sqs",
-        region_name=settings.aws_region,
-    )
-    if settings.sqs_queue_url
-    else None
-)
-
 
 app = FastAPI(
     title="AI Research Assistant",
@@ -54,23 +40,6 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization"],
 )
 
-
-async def publish_job(job_id: int):
-    if sqs is None or not settings.sqs_queue_url:
-        raise RuntimeError("SQS is not configured.")
-
-    response = await asyncio.to_thread(
-        sqs.send_message,
-        QueueUrl=settings.sqs_queue_url,
-        MessageBody=json.dumps({
-            "job_id": job_id,
-        }),
-    )
-
-    if not response.get("MessageId"):
-        raise RuntimeError("SQS did not confirm message delivery.")
-
-    return response["MessageId"]
 
 @app.get("/health")
 async def health():
@@ -99,7 +68,6 @@ async def create_research(request: ResearchRequest):
             user_input=request.user_input,
         )
 
-        await publish_job(job_id)
 
         return ResearchResponse(
             session_id=request.session_id,
@@ -165,7 +133,6 @@ async def submit_clarification(
             idempotency_key=request.idempotency_key,
         )
 
-        await publish_job(job_id)
 
         return {
             "session_id": session_id,
@@ -218,7 +185,6 @@ async def submit_selection(
             idempotency_key=request.idempotency_key,
         )
 
-        await publish_job(job_id)
 
         return {
             "session_id": session_id,
@@ -268,7 +234,6 @@ async def submit_email(
             idempotency_key=request.idempotency_key,
         )
 
-        await publish_job(job_id)
 
         return {
             "session_id": session_id,

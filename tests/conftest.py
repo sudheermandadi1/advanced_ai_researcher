@@ -42,5 +42,4 @@ async def prepare_test_database():
         await connection.run_sync(Base.metadata.create_all)
 
     yield
-
-    await engine.dispose()
+    

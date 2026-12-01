@@ -8,6 +8,7 @@ from backend.database import (
     engine,
     ResearchWorkflow,
     ResearchJob,
+    OutboxEvent,
     create_workflow_and_job,
     get_workflow,
     get_chat_messages,
@@ -80,6 +81,10 @@ async def test_create_workflow_and_job(session_id):
     assert job_id > 0
     assert workflow is not None
     assert workflow.status == "queued"
+    async with SessionLocal() as db:
+        from sqlalchemy import select
+        events = await db.execute(select(OutboxEvent).where(OutboxEvent.job_id == job_id))
+        assert len(list(events.scalars().all())) == 1
 
 
 @pytest.mark.asyncio
@@ -218,6 +223,9 @@ async def test_claim_job_increments_attempts(session_id):
 
     assert job.status == "running"
     assert job.attempts == 1
+    assert job.fencing_token == 1
+    assert job.worker_id is not None
+    assert job.lease_expires_at is not None
 
 
 @pytest.mark.asyncio
@@ -251,11 +259,11 @@ async def test_finish_and_retry_job(session_id):
         "Research topic two",
     )
 
-    await claim_job(first_id)
-    await claim_job(second_id)
+    first_claim = await claim_job(first_id)
+    second_claim = await claim_job(second_id)
 
-    await finish_job(first_id, "completed")
-    await retry_job(second_id)
+    await finish_job(first_id, "completed", first_claim.worker_id, first_claim.fencing_token)
+    await retry_job(second_id, second_claim.worker_id, second_claim.fencing_token)
 
     async with SessionLocal() as db:
         completed = await db.get(ResearchJob, first_id)

@@ -52,7 +52,7 @@ async def test_missing_job_id_returns_batch_failure():
 
 
 @pytest.mark.asyncio
-async def test_research_retry_returns_batch_failure(
+async def test_durable_database_retry_acknowledges_sqs_message(
     monkeypatch,
 ):
 
@@ -73,9 +73,9 @@ async def test_research_retry_returns_batch_failure(
         ]
     })
 
-    assert result["batchItemFailures"] == [
-        {"itemIdentifier": "msg-3"}
-    ]
+    # Research retries are now persisted through job state + outbox.
+    # Once that DB transition succeeds, the SQS message is acknowledged.
+    assert result["batchItemFailures"] == []
 
 
 @pytest.mark.asyncio

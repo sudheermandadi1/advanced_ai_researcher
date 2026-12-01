@@ -2,15 +2,19 @@
 import logging
 import os
 
-import boto3
-
-from botocore.exceptions import BotoCoreError, ClientError
 from email.message import EmailMessage
+from email.policy import SMTP
+from io import BytesIO
 from pathlib import Path
 
-from dotenv import load_dotenv
+import boto3
 
-load_dotenv()
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+)
+
+from pypdf import PdfReader
 
 from agents import (
     Agent,
@@ -20,14 +24,21 @@ from agents import (
 )
 
 from backend.config import settings
-from backend.email_tool import generate_pdf
+
+from backend.email_tool import (
+    generate_pdf,
+    validate_pdf,
+)
 
 
 logger = logging.getLogger(__name__)
 
 EMAIL_ADDRESS = os.getenv("EMAIL_ADDRESS")
 
-SES_REGION = os.getenv("AWS_REGION", "eu-central-1")
+SES_REGION = os.getenv(
+    "AWS_REGION",
+    "eu-central-1",
+)
 
 ses_client = boto3.client(
     "sesv2",
@@ -38,11 +49,16 @@ MODEL_NAME = settings.email_model
 
 
 def get_email_context(ctx: RunContextWrapper[dict]):
+    """Retrieve trusted recipient and report information."""
+
     context = ctx.context
 
     recipient = context.get("authorized_email")
 
-    if not recipient or not recipient.strip():
+    if (
+        not isinstance(recipient, str)
+        or not recipient.strip()
+    ):
         raise ValueError(
             "Recipient email address is missing."
         )
@@ -54,52 +70,74 @@ def get_email_context(ctx: RunContextWrapper[dict]):
             "Trusted research report data is missing."
         )
 
-    markdown_report = report_data.get("markdown_report")
-    short_summary = report_data.get("short_summary")
+    markdown_report = report_data.get(
+        "markdown_report"
+    )
 
-    if not isinstance(markdown_report, str) or not markdown_report.strip():
-        raise ValueError("Research report is empty.")
+    short_summary = report_data.get(
+        "short_summary"
+    )
 
-    if not isinstance(short_summary, str) or not short_summary.strip():
-        raise ValueError("Research summary is empty.")
+    if (
+        not isinstance(markdown_report, str)
+        or not markdown_report.strip()
+    ):
+        raise ValueError(
+            "Research report is empty."
+        )
 
-    return recipient, report_data
+    if (
+        not isinstance(short_summary, str)
+        or not short_summary.strip()
+    ):
+        raise ValueError(
+            "Research summary is empty."
+        )
+
+    return recipient.strip(), report_data
 
 
 @function_tool
 def generate_pdf_tool(
     ctx: RunContextWrapper[dict],
 ) -> str:
-    """Generate the PDF using trusted report data."""
+    """Generate and validate the PDF using trusted report data."""
 
     logger.info("PDF generation tool started.")
 
     try:
+
         _, report_data = get_email_context(ctx)
 
-        markdown_report = report_data["markdown_report"]
-
         pdf_path = Path(
-            generate_pdf(markdown_report)
+            generate_pdf(
+                report_data["markdown_report"]
+            )
         ).resolve()
 
-        if not pdf_path.is_file():
-            raise RuntimeError("PDF generation failed.")
+        page_count = validate_pdf(
+            str(pdf_path)
+        )
 
-        if pdf_path.stat().st_size == 0:
-            raise RuntimeError("Generated PDF is empty.")
-
-        ctx.context["generated_pdf_path"] = str(pdf_path)
+        ctx.context["generated_pdf_path"] = str(
+            pdf_path
+        )
 
         logger.info(
-            "PDF generation tool completed successfully. Size: %d bytes.",
+            "PDF generated and validated. "
+            "Size: %d bytes, Pages: %d",
             pdf_path.stat().st_size,
+            page_count,
         )
 
         return str(pdf_path)
 
     except Exception:
-        logger.exception("PDF generation tool failed.")
+
+        logger.exception(
+            "PDF generation tool failed."
+        )
+
         raise
 
 
@@ -110,7 +148,11 @@ def send_email(
     html_body: str,
     pdf_path: str,
 ):
-    logger.info("Starting Amazon SES email delivery.")
+    """Construct and send a MIME email through Amazon SES."""
+
+    logger.info(
+        "Starting Amazon SES email delivery."
+    )
 
     if not EMAIL_ADDRESS:
         raise RuntimeError(
@@ -129,64 +171,128 @@ def send_email(
             "Attachment must be a PDF file."
         )
 
-    message = EmailMessage()
+    # Read the original PDF bytes.
+    pdf_bytes = pdf_file.read_bytes()
+
+    # Validate the exact bytes that will be attached.
+    if not pdf_bytes.startswith(b"%PDF-"):
+        raise ValueError(
+            "Attachment has an invalid PDF signature."
+        )
+
+    if b"%%EOF" not in pdf_bytes[-1024:]:
+        raise ValueError(
+            "Attachment appears to be incomplete."
+        )
+
+    reader = PdfReader(
+        BytesIO(pdf_bytes),
+        strict=True,
+    )
+
+    if reader.is_encrypted:
+        raise ValueError(
+            "Cannot send an encrypted PDF attachment."
+        )
+
+    page_count = len(reader.pages)
+
+    if page_count < 1:
+        raise ValueError(
+            "PDF attachment contains no pages."
+        )
+
+    logger.info(
+        "PDF attachment validated. "
+        "Size: %d bytes, Pages: %d",
+        len(pdf_bytes),
+        page_count,
+    )
+
+    # Construct email.
+    message = EmailMessage(
+        policy=SMTP
+    )
 
     message["From"] = EMAIL_ADDRESS
     message["To"] = recipient_email
     message["Subject"] = subject
 
-    message.set_content(text_body)
+    message.set_content(
+        text_body
+    )
 
     message.add_alternative(
         html_body,
         subtype="html",
     )
 
-    with open(pdf_file, "rb") as pdf:
-        message.add_attachment(
-            pdf.read(),
-            maintype="application",
-            subtype="pdf",
-            filename="Research_Report.pdf",
-        )
+    # Attach the actual PDF bytes.
+    message.add_attachment(
+        pdf_bytes,
+        maintype="application",
+        subtype="pdf",
+        filename="Research_Report.pdf",
+    )
+
+    raw_email = message.as_bytes(
+        policy=SMTP
+    )
 
     logger.info(
-        "Email message prepared. PDF attachment size: %d bytes.",
-        pdf_file.stat().st_size,
+        "MIME email prepared. "
+        "Raw email size: %d bytes. "
+        "PDF size: %d bytes.",
+        len(raw_email),
+        len(pdf_bytes),
     )
 
     try:
+
         logger.info(
-            "Submitting email through Amazon SES in region %s.",
+            "Submitting email through SES in region %s.",
             SES_REGION,
         )
 
         response = ses_client.send_email(
             FromEmailAddress=EMAIL_ADDRESS,
             Destination={
-                "ToAddresses": [recipient_email],
+                "ToAddresses": [
+                    recipient_email
+                ],
             },
             Content={
                 "Raw": {
-                    "Data": message.as_bytes(),
+                    "Data": raw_email,
                 },
             },
         )
 
-        message_id = response.get("MessageId")
+        message_id = response.get(
+            "MessageId"
+        )
+
+        if not message_id:
+            raise RuntimeError(
+                "SES did not return an email MessageId."
+            )
 
         logger.info(
-            "Email successfully accepted by Amazon SES. Message ID: %s",
+            "SES accepted email. Message ID: %s",
             message_id,
         )
 
         return message_id
 
     except ClientError as exc:
-        error = exc.response.get("Error", {})
+
+        error = exc.response.get(
+            "Error",
+            {},
+        )
 
         logger.error(
-            "Amazon SES rejected the email. Error code: %s. Message: %s",
+            "SES rejected email. Code: %s, Message: %s",
             error.get("Code"),
             error.get("Message"),
         )
@@ -194,15 +300,19 @@ def send_email(
         raise
 
     except BotoCoreError:
+
         logger.exception(
-            "AWS SDK error during Amazon SES email delivery."
+            "AWS SDK error during SES delivery."
         )
+
         raise
 
     except Exception:
+
         logger.exception(
-            "Unexpected error during Amazon SES email delivery."
+            "Unexpected error during SES delivery."
         )
+
         raise
 
 
@@ -214,21 +324,37 @@ def send_email_tool(
     html_body: str,
     pdf_path: str,
 ) -> str:
-    """Send the report PDF to the application-provided recipient."""
+    """Send the report PDF to the application-authorized recipient."""
 
     logger.info("Email sending tool started.")
 
     try:
+
         recipient_email, _ = get_email_context(ctx)
 
-        if not subject or not subject.strip():
-            raise ValueError("Email subject cannot be empty.")
+        if (
+            not subject
+            or not subject.strip()
+        ):
+            raise ValueError(
+                "Email subject cannot be empty."
+            )
 
-        if not text_body or not text_body.strip():
-            raise ValueError("Email body cannot be empty.")
+        if (
+            not text_body
+            or not text_body.strip()
+        ):
+            raise ValueError(
+                "Email body cannot be empty."
+            )
 
-        if not html_body or not html_body.strip():
-            raise ValueError("HTML email body cannot be empty.")
+        if (
+            not html_body
+            or not html_body.strip()
+        ):
+            raise ValueError(
+                "HTML email body cannot be empty."
+            )
 
         generated_pdf_path = ctx.context.get(
             "generated_pdf_path"
@@ -239,8 +365,13 @@ def send_email_tool(
                 "PDF must be generated before sending."
             )
 
-        requested_path = Path(pdf_path).resolve()
-        authorized_path = Path(generated_pdf_path).resolve()
+        requested_path = Path(
+            pdf_path
+        ).resolve()
+
+        authorized_path = Path(
+            generated_pdf_path
+        ).resolve()
 
         if requested_path != authorized_path:
             raise ValueError(
@@ -250,36 +381,54 @@ def send_email_tool(
 
         message_id = send_email(
             recipient_email=recipient_email,
-            subject=subject,
+            subject=subject.strip(),
             text_body=text_body,
             html_body=html_body,
             pdf_path=str(authorized_path),
         )
 
         logger.info(
-            "Email sending tool completed successfully. SES Message ID: %s",
+            "Email successfully accepted by SES. "
+            "Message ID: %s",
             message_id,
         )
 
+        # Remove temporary file only after SES accepts it.
         try:
+
             os.remove(authorized_path)
-            logger.info("Temporary PDF file removed.")
+
+            logger.info(
+                "Temporary PDF file removed."
+            )
+
         except OSError:
+
             logger.warning(
                 "Could not remove temporary PDF file.",
                 exc_info=True,
             )
 
-        ctx.context.pop("generated_pdf_path", None)
+        ctx.context.pop(
+            "generated_pdf_path",
+            None,
+        )
 
         return (
-            f"Email successfully submitted to Amazon SES for "
-            f"{recipient_email}. Research_Report.pdf was attached. "
+            f"Email successfully submitted to Amazon SES "
+            f"for {recipient_email}. "
+            f"Research_Report.pdf was attached. "
             f"SES Message ID: {message_id}"
         )
 
     except Exception:
-        logger.exception("Email sending tool failed.")
+
+        # Keep the generated PDF if sending fails.
+        logger.exception(
+            "Email sending tool failed. "
+            "Generated PDF is retained for debugging."
+        )
+
         raise
 
 

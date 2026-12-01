@@ -26,18 +26,12 @@ def test_research_submission(monkeypatch):
         AsyncMock(return_value=None),
     )
 
+    create_job = AsyncMock(return_value=101)
+
     monkeypatch.setattr(
         main,
         "create_workflow_and_job",
-        AsyncMock(return_value=101),
-    )
-
-    publish = AsyncMock()
-
-    monkeypatch.setattr(
-        main,
-        "publish_job",
-        publish,
+        create_job,
     )
 
     response = client.post(
@@ -50,7 +44,8 @@ def test_research_submission(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["status"] == "queued"
-    publish.assert_awaited_once_with(101)
+
+    create_job.assert_awaited_once()
 
 
 def test_duplicate_research_session(monkeypatch):
@@ -110,7 +105,6 @@ def test_clarification_and_selection_endpoints(
     )
 
     create_job = AsyncMock(return_value=200)
-    publish = AsyncMock()
 
     monkeypatch.setattr(
         main,
@@ -118,17 +112,11 @@ def test_clarification_and_selection_endpoints(
         create_job,
     )
 
-    monkeypatch.setattr(
-        main,
-        "publish_job",
-        publish,
-    )
-
     clarification = client.post(
         "/workflow/api-test-3/clarification",
         json={
             "answers": ["GPT and Claude"],
-            "idempotency_key": "clarification-test-001"
+            "idempotency_key": "clarification-test-001",
         },
     )
 
@@ -136,7 +124,7 @@ def test_clarification_and_selection_endpoints(
         "/workflow/api-test-3/selection",
         json={
             "selected_search_ids": [1, 2],
-           "idempotency_key": "selection-test-001",
+            "idempotency_key": "selection-test-001",
         },
     )
 
@@ -144,7 +132,6 @@ def test_clarification_and_selection_endpoints(
     assert selection.status_code == 200
 
     assert create_job.await_count == 2
-    assert publish.await_count == 2
 
 
 def test_email_requires_explicit_confirmation():
@@ -154,7 +141,7 @@ def test_email_requires_explicit_confirmation():
         json={
             "recipient_email": "test@example.com",
             "confirm_send": False,
-            "idempotency_key": "email-confirm-test-001"
+            "idempotency_key": "email-confirm-test-001",
         },
     )
 
@@ -163,18 +150,12 @@ def test_email_requires_explicit_confirmation():
 
 def test_email_submission(monkeypatch):
 
+    create_job = AsyncMock(return_value=300)
+
     monkeypatch.setattr(
         main,
         "create_email_job",
-        AsyncMock(return_value=300),
-    )
-
-    publish = AsyncMock()
-
-    monkeypatch.setattr(
-        main,
-        "publish_job",
-        publish,
+        create_job,
     )
 
     response = client.post(
@@ -182,11 +163,11 @@ def test_email_submission(monkeypatch):
         json={
             "recipient_email": "test@example.com",
             "confirm_send": True,
-           "idempotency_key": "email-submit-test-001"
+            "idempotency_key": "email-submit-test-001",
         },
     )
 
     assert response.status_code == 200
     assert response.json()["status"] == "queued"
 
-    publish.assert_awaited_once_with(300)
+    create_job.assert_awaited_once()
