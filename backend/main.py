@@ -1,4 +1,10 @@
 
+import asyncio
+import json
+import logging
+
+import boto3
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from mangum import Mangum
@@ -11,6 +17,7 @@ from backend.database import (
     create_workflow_and_job,
     get_chat_messages,
     get_workflow,
+    mark_outbox_published_for_job,
 )
 
 from backend.schemas import (
@@ -26,6 +33,100 @@ from backend.schemas import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------
+# SQS CLIENT
+# --------------------------------------------------
+
+sqs = None
+
+if settings.sqs_queue_url:
+    sqs = boto3.client(
+        "sqs",
+        region_name=settings.aws_region,
+    )
+
+
+# --------------------------------------------------
+# IMMEDIATE SQS PUBLISHING
+# --------------------------------------------------
+
+async def publish_job(job_id: int):
+    """
+    Send a job ID directly to SQS.
+
+    This function does not update the database.
+    """
+
+    if sqs is None or not settings.sqs_queue_url:
+        raise RuntimeError("SQS is not configured.")
+
+    response = await asyncio.to_thread(
+        sqs.send_message,
+        QueueUrl=settings.sqs_queue_url,
+        MessageBody=json.dumps({
+            "job_id": job_id,
+        }),
+    )
+
+    logger.info(
+        "Job %s accepted by SQS. MessageId: %s",
+        job_id,
+        response.get("MessageId"),
+    )
+
+    return response
+
+
+async def dispatch_job(job_id: int):
+    """
+    Immediately publish a committed job to SQS.
+
+    If SQS publishing fails, its outbox event remains
+    pending for the scheduled recovery publisher.
+
+    If SQS accepts the message, mark all pending
+    dispatch events for this job as published.
+    """
+
+    try:
+        await publish_job(job_id)
+
+    except Exception:
+        logger.exception(
+            "Immediate SQS publishing failed for job %s. "
+            "The outbox event remains available for recovery.",
+            job_id,
+        )
+        return
+
+    try:
+        updated = await mark_outbox_published_for_job(
+            job_id
+        )
+
+        logger.info(
+            "Marked %s outbox event(s) as published for job %s.",
+            updated,
+            job_id,
+        )
+
+    except Exception:
+        # SQS may already have accepted the message.
+        # Do not send it again here.
+        # Recovery must handle the remaining pending event.
+        logger.exception(
+            "SQS accepted job %s, but its outbox event "
+            "could not be marked published.",
+            job_id,
+        )
+
+
+# --------------------------------------------------
+# FASTAPI APPLICATION
+# --------------------------------------------------
 
 app = FastAPI(
     title="AI Research Assistant",
@@ -41,6 +142,10 @@ app.add_middleware(
 )
 
 
+# --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
+
 @app.get("/health")
 async def health():
     return {
@@ -48,12 +153,19 @@ async def health():
     }
 
 
+# --------------------------------------------------
+# CREATE RESEARCH
+# --------------------------------------------------
+
 @app.post(
     "/research",
     response_model=ResearchResponse,
 )
 async def create_research(request: ResearchRequest):
-    existing = await get_workflow(request.session_id)
+
+    existing = await get_workflow(
+        request.session_id
+    )
 
     if existing is not None:
         raise HTTPException(
@@ -68,6 +180,9 @@ async def create_research(request: ResearchRequest):
             user_input=request.user_input,
         )
 
+        # Database transaction is committed.
+        # Immediately attempt SQS publishing.
+        await dispatch_job(job_id)
 
         return ResearchResponse(
             session_id=request.session_id,
@@ -80,17 +195,26 @@ async def create_research(request: ResearchRequest):
         raise
 
     except Exception:
+        logger.exception(
+            "Unable to submit research job."
+        )
+
         raise HTTPException(
             status_code=503,
             detail="Unable to submit the research job.",
         )
 
 
+# --------------------------------------------------
+# SUBMIT CLARIFICATION
+# --------------------------------------------------
+
 @app.post("/workflow/{session_id}/clarification")
 async def submit_clarification(
     session_id: str,
     request: ClarificationRequest,
 ):
+
     workflow = await get_workflow(session_id)
 
     if workflow is None:
@@ -100,10 +224,11 @@ async def submit_clarification(
         )
 
     previous = workflow.workflow_json or {}
+
     questions = previous.get(
         "clarifying_questions",
         [],
-    )
+    )    
 
     if len(request.answers) != len(questions):
         raise HTTPException(
@@ -133,6 +258,7 @@ async def submit_clarification(
             idempotency_key=request.idempotency_key,
         )
 
+        await dispatch_job(job_id)
 
         return {
             "session_id": session_id,
@@ -147,17 +273,26 @@ async def submit_clarification(
         )
 
     except Exception:
+        logger.exception(
+            "Unable to submit clarification."
+        )
+
         raise HTTPException(
             503,
             "Unable to submit clarification.",
         )
 
 
+# --------------------------------------------------
+# SUBMIT SEARCH SELECTION
+# --------------------------------------------------
+
 @app.post("/workflow/{session_id}/selection")
 async def submit_selection(
     session_id: str,
     request: SearchSelectionRequest,
 ):
+
     workflow = await get_workflow(session_id)
 
     if workflow is None:
@@ -185,6 +320,7 @@ async def submit_selection(
             idempotency_key=request.idempotency_key,
         )
 
+        await dispatch_job(job_id)
 
         return {
             "session_id": session_id,
@@ -199,14 +335,23 @@ async def submit_selection(
         )
 
     except Exception:
+        logger.exception(
+            "Unable to submit approved searches."
+        )
+
         raise HTTPException(
             503,
             "Unable to submit approved searches.",
         )
 
 
+# --------------------------------------------------
+# MESSAGE ENDPOINT
+# --------------------------------------------------
+
 @app.post("/workflow/{session_id}/message")
 async def submit_message(session_id: str):
+
     raise HTTPException(
         400,
         detail=(
@@ -216,11 +361,16 @@ async def submit_message(session_id: str):
     )
 
 
+# --------------------------------------------------
+# SUBMIT EMAIL
+# --------------------------------------------------
+
 @app.post("/workflow/{session_id}/email")
 async def submit_email(
     session_id: str,
     request: EmailRequest,
 ):
+
     if request.confirm_send is not True:
         raise HTTPException(
             400,
@@ -234,6 +384,7 @@ async def submit_email(
             idempotency_key=request.idempotency_key,
         )
 
+        await dispatch_job(job_id)
 
         return {
             "session_id": session_id,
@@ -248,17 +399,26 @@ async def submit_email(
         )
 
     except Exception:
+        logger.exception(
+            "Unable to submit email delivery."
+        )
+
         raise HTTPException(
             503,
             detail="Unable to submit email delivery.",
         )
 
 
+# --------------------------------------------------
+# WORKFLOW STATUS
+# --------------------------------------------------
+
 @app.get(
     "/workflow/{session_id}",
     response_model=WorkflowStatusResponse,
 )
 async def workflow_status(session_id: str):
+
     workflow = await get_workflow(session_id)
 
     if workflow is None:
@@ -283,11 +443,16 @@ async def workflow_status(session_id: str):
     )
 
 
+# --------------------------------------------------
+# CHAT HISTORY
+# --------------------------------------------------
+
 @app.get(
     "/workflow/{session_id}/messages",
     response_model=ChatHistoryResponse,
 )
 async def chat_history(session_id: str):
+
     workflow = await get_workflow(session_id)
 
     if workflow is None:
@@ -310,6 +475,10 @@ async def chat_history(session_id: str):
         ],
     )
 
+
+# --------------------------------------------------
+# AWS LAMBDA HANDLER
+# --------------------------------------------------
 
 handler = Mangum(
     app,

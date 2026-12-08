@@ -1,7 +1,7 @@
 
 from datetime import datetime, timezone, timedelta
 from typing import Any
-
+from sqlalchemy import exists
 from sqlalchemy import (
     DateTime,
     ForeignKey,
@@ -142,7 +142,10 @@ class ResearchJob(Base):
         default=0,
     )
 
-    worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    worker_id: Mapped[str | None] = mapped_column(
+        String(128), 
+        nullable=True
+    )
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     fencing_token: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
@@ -164,27 +167,141 @@ class ResearchJob(Base):
 class OutboxEvent(Base):
     __tablename__ = "outbox_events"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    job_id: Mapped[int] = mapped_column(ForeignKey("research_jobs.id", ondelete="CASCADE"), nullable=False, index=True)
-    event_type: Mapped[str] = mapped_column(String(40), nullable=False, default="dispatch_job")
-    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending", index=True)
-    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
-    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        autoincrement=True,
+    )
+    job_id: Mapped[int] = mapped_column(
+        ForeignKey("research_jobs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    event_type: Mapped[str] = mapped_column(
+        String(40),
+        default="dispatch_job",
+        nullable=False,
+    )
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        default="pending",
+        nullable=False,
+        index=True,
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        nullable=False,
+        index=True,
+    )
+    locked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        nullable=False,
+    )
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    last_error: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
 
 
-def add_outbox_event(db, job: ResearchJob):
-    db.add(OutboxEvent(
-        job_id=job.id,
-        event_type="dispatch_job",
-        payload={"job_id": job.id},
-        status="pending",
-        available_at=utcnow(),
-    ))
+
+class ResearchExecutionStep(Base):
+    """
+    Durable checkpoint for one unit of a research job.
+
+    A search is identified by its approved search ID.
+    The final report uses the fixed key "final".
+    """
+
+    __tablename__ = "research_execution_steps"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "job_id",
+            "step_type",
+            "step_key",
+            name="uq_research_execution_step",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        autoincrement=True,
+    )
+
+    job_id: Mapped[int] = mapped_column(
+        ForeignKey("research_jobs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    step_type: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+    )
+
+    step_key: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="completed",
+    )
+
+    input_data: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+    )
+
+    output_data: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+    )
+
+    worker_id: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+    )
+
+    fencing_token: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        nullable=False,
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        onupdate=utcnow,
+        nullable=False,
+    )
 
 
 class ChatMessage(Base):
@@ -234,6 +351,17 @@ async def init_db():
 
 async def close_db():
     await engine.dispose()
+
+
+
+def add_outbox_event(db, job: ResearchJob):
+    db.add(OutboxEvent(
+        job_id=job.id,
+        event_type="dispatch_job",
+        payload={"job_id": job.id},
+        status="pending",
+        available_at=utcnow(),
+    ))
 
 
 async def create_workflow_and_job(
@@ -469,7 +597,7 @@ async def create_action_job(
             db.add(job)
             await db.flush()
             add_outbox_event(db, job)
-
+ 
             db.add(
                 ChatMessage(
                     session_id=session_id,
@@ -609,7 +737,8 @@ async def retry_job(job_id: int, worker_id: str, fencing_token: int) -> bool:
             if result.scalar_one_or_none() is None:
                 return False
             job = await db.get(ResearchJob, job_id)
-            if job and job.job_type != "email": add_outbox_event(db, job)
+            if job and job.job_type != "email": 
+                add_outbox_event(db, job)
         return True
 
 
@@ -655,7 +784,7 @@ async def create_email_job(
                         "Idempotency key was reused with a different recipient."
                     )
 
-                await db.commit()
+                await db.commit()  
                 return existing_job.id
 
             if workflow.status != "awaiting_email":
@@ -760,65 +889,441 @@ async def transition_claimed_job(
 
 async def recover_expired_jobs() -> dict[str, int]:
     now = utcnow()
-    recovered = failed = email_uncertain = 0
+
+    recovered = 0
+    failed = 0
+    email_uncertain = 0
+
     async with SessionLocal() as db:
         async with db.begin():
-            result = await db.execute(select(ResearchJob).where(
-                ResearchJob.status == "running", ResearchJob.lease_expires_at.is_not(None),
-                ResearchJob.lease_expires_at <= now,
-            ).with_for_update(skip_locked=True))
+            result = await db.execute(
+                select(ResearchJob)
+                .where(
+                    ResearchJob.status == "running",
+                    ResearchJob.lease_expires_at.is_not(None),
+                    ResearchJob.lease_expires_at <= now,
+                )
+                .with_for_update(skip_locked=True)
+            )
+
             for job in result.scalars().all():
-                workflow = await db.get(ResearchWorkflow, job.session_id)
-                job.worker_id = None; job.lease_expires_at = None; job.heartbeat_at = None
+                workflow = await db.get(
+                    ResearchWorkflow,
+                    job.session_id,
+                )
+
+                # Remove the expired worker ownership.
+                job.worker_id = None
+                job.lease_expires_at = None
+                job.heartbeat_at = None
+
                 if job.job_type == "email":
-                    job.status = "failed"; email_uncertain += 1
+                    # Never automatically retry uncertain email delivery.
+                    job.status = "failed"
+                    email_uncertain += 1
+
                     if workflow:
                         workflow.status = "failed"
-                        workflow.error_message = "Email delivery outcome is uncertain; automatic retry was prevented."
-                        db.add(ChatMessage(session_id=job.session_id, role="assistant", content="Email delivery could not be confirmed. Please check the recipient inbox before requesting another delivery."))
-                elif job.attempts < getattr(settings, "max_job_attempts", 3):
-                    job.status = "queued"; recovered += 1
+                        workflow.error_message = (
+                            "Email delivery outcome is uncertain; "
+                            "automatic retry was prevented."
+                        )
+
+                    db.add(
+                        ChatMessage(
+                            session_id=job.session_id,
+                            role="assistant",
+                            content=(
+                                "Email delivery could not be confirmed. "
+                                "Please check the recipient inbox before "
+                                "requesting another delivery."
+                            ),
+                        )
+                    )
+
+                elif job.attempts < getattr(
+                    settings,
+                    "max_job_attempts",
+                    3,
+                ):
+                    # Requeue the same logical job.
+                    job.status = "queued"
+                    recovered += 1
+
+                    # Create a new dispatch event.
                     add_outbox_event(db, job)
-                    if workflow: workflow.status = "queued"
+
+                    if workflow:
+                        workflow.status = "queued"
+                        workflow.error_message = None
+
                 else:
-                    job.status = "failed"; failed += 1
+                    job.status = "failed"
+                    failed += 1
+
                     if workflow:
                         workflow.status = "failed"
-                        workflow.error_message = "Research job lease expired after maximum attempts."
-                        db.add(ChatMessage(session_id=job.session_id, role="assistant", content="The research workflow failed after multiple attempts. Please try again."))
-        return {"recovered": recovered, "failed": failed, "email_uncertain": email_uncertain}
+                        workflow.error_message = (
+                            "Research job lease expired "
+                            "after maximum attempts."
+                        )
+
+                    db.add(
+                        ChatMessage(
+                            session_id=job.session_id,
+                            role="assistant",
+                            content=(
+                                "The research workflow failed after "
+                                "multiple attempts. Please try again."
+                            ),
+                        )
+                    )
+
+    return {
+        "recovered": recovered,
+        "failed": failed,
+        "email_uncertain": email_uncertain,
+    }
 
 
 async def claim_outbox_batch(limit: int = 50):
-    now = utcnow(); lock_seconds = 60
+    now = utcnow()
+    lock_seconds = 60
+
     async with SessionLocal() as db:
         async with db.begin():
-            result = await db.execute(select(OutboxEvent).where(
-                OutboxEvent.status == "pending", OutboxEvent.available_at <= now,
-                (OutboxEvent.locked_until.is_(None) | (OutboxEvent.locked_until <= now)),
-            ).order_by(OutboxEvent.id).limit(limit).with_for_update(skip_locked=True))
+
+            # Pending events for jobs that are no longer queued
+            # are no longer needed for dispatch.
+            stale_events = exists().where(
+                ResearchJob.id == OutboxEvent.job_id,
+                ResearchJob.status != "queued",
+            )
+
+            await db.execute(
+                update(OutboxEvent)
+                .where(
+                    OutboxEvent.status == "pending",
+                    stale_events,
+                )
+                .values(
+                    status="published",
+                    published_at=now,
+                    locked_until=None,
+                    last_error=None,
+                )
+            )
+
+            # Claim only events whose jobs are currently queued.
+            result = await db.execute(
+                select(OutboxEvent)
+                .join(
+                    ResearchJob,
+                    ResearchJob.id == OutboxEvent.job_id,
+                )
+                .where(
+                    OutboxEvent.status == "pending",
+                    OutboxEvent.available_at <= now,
+                    ResearchJob.status == "queued",
+                    (
+                        OutboxEvent.locked_until.is_(None)
+                        | (OutboxEvent.locked_until <= now)
+                    ),
+                )
+                .order_by(OutboxEvent.id)
+                .limit(limit)
+                .with_for_update(
+                    of=OutboxEvent,
+                    skip_locked=True,
+                )
+            )
+
             events = list(result.scalars().all())
+
             for event in events:
-                event.locked_until = now + timedelta(seconds=lock_seconds)
+                event.locked_until = now + timedelta(
+                    seconds=lock_seconds
+                )
                 event.attempts += 1
-            return [(event.id, event.payload) for event in events]
+
+            return [
+                (event.id, event.payload)
+                for event in events
+            ]
 
 
-async def mark_outbox_published(event_id: int):
+async def mark_outbox_published_for_job(job_id: int) -> int:
+    """
+    Mark all pending dispatch events for a job as published.
+
+    Used after immediate API-to-SQS publishing succeeds.
+    """
+
+    now = utcnow()
+
     async with SessionLocal() as db:
-        await db.execute(update(OutboxEvent).where(OutboxEvent.id == event_id).values(
-            status="published", published_at=utcnow(), locked_until=None, last_error=None
-        ))
+        result = await db.execute(
+            update(OutboxEvent)
+            .where(
+                OutboxEvent.job_id == job_id,
+                OutboxEvent.event_type == "dispatch_job",
+                OutboxEvent.status == "pending",
+            )
+            .values(
+                status="published",
+                published_at=now,
+                locked_until=None,
+                last_error=None,
+            )
+        )
+
         await db.commit()
 
+        return result.rowcount or 0
 
-async def mark_outbox_failed(event_id: int, error: str):
+
+async def mark_outbox_published(event_id: int) -> bool:
+    """
+    Mark the event's job dispatch as published.
+
+    Once one dispatch for a job succeeds, other pending
+    dispatch events for that same job are unnecessary.
+    """
+
     async with SessionLocal() as db:
         async with db.begin():
-            event = await db.get(OutboxEvent, event_id)
-            if event is None: return
-            delay = min(300, 2 ** min(event.attempts, 8))
-            event.status = "pending"
-            event.available_at = utcnow() + timedelta(seconds=delay)
+
+            event = await db.get(
+                OutboxEvent,
+                event_id,
+            )
+
+            if event is None:
+                return False
+
+            job_id = event.job_id
+
+            result = await db.execute(
+                update(OutboxEvent)
+                .where(
+                    OutboxEvent.job_id == job_id,
+                    OutboxEvent.event_type == "dispatch_job",
+                    OutboxEvent.status == "pending",
+                )
+                .values(
+                    status="published",
+                    published_at=utcnow(),
+                    locked_until=None,
+                    last_error=None,
+                )
+            )
+
+            return (result.rowcount or 0) > 0
+
+
+async def mark_outbox_failed(
+    event_id: int,
+    error: str,
+):
+    """
+    Keep a failed dispatch pending for a later retry.
+
+    Do not reset an event that has already been published.
+    """
+
+    async with SessionLocal() as db:
+        async with db.begin():
+
+            event = await db.get(
+                OutboxEvent,
+                event_id,
+            )
+
+            if event is None:
+                return
+
+            if event.status != "pending":
+                return
+
+            delay = min(
+                300,
+                2 ** min(event.attempts, 8),
+            )
+
+            event.available_at = (
+                utcnow() + timedelta(seconds=delay)
+            )
+
             event.locked_until = None
             event.last_error = error[:2000]
+
+
+
+async def get_completed_execution_step(
+    job_id: int,
+    step_type: str,
+    step_key: str,
+) -> dict[str, Any] | None:
+    """Return a previously committed checkpoint output, if one exists."""
+
+    async with SessionLocal() as db:
+        result = await db.execute(
+            select(ResearchExecutionStep).where(
+                ResearchExecutionStep.job_id == job_id,
+                ResearchExecutionStep.step_type == step_type,
+                ResearchExecutionStep.step_key == step_key,
+                ResearchExecutionStep.status == "completed",
+            )
+        )
+
+        step = result.scalar_one_or_none()
+
+        return dict(step.output_data) if step is not None else None
+
+
+
+async def save_execution_step(
+    job_id: int,
+    worker_id: str,
+    fencing_token: int,
+    step_type: str,
+    step_key: str,
+    input_data: dict[str, Any],
+    output_data: dict[str, Any],
+) -> dict[str, Any]:
+
+    now = utcnow()
+
+    async with SessionLocal() as db:
+        async with db.begin():
+
+            job_result = await db.execute(
+                select(ResearchJob)
+                .where(
+                    ResearchJob.id == job_id,
+                    ResearchJob.status == "running",
+                    ResearchJob.worker_id == worker_id,
+                    ResearchJob.fencing_token == fencing_token,
+                    ResearchJob.lease_expires_at > now,
+                )
+                .with_for_update()
+            )
+
+            job = job_result.scalar_one_or_none()
+
+            if job is None:
+                raise RuntimeError(
+                    f"Job {job_id} lease ownership was lost; "
+                    "checkpoint was not saved."
+                )
+
+            step_result = await db.execute(
+                select(ResearchExecutionStep)
+                .where(
+                    ResearchExecutionStep.job_id == job_id,
+                    ResearchExecutionStep.step_type == step_type,
+                    ResearchExecutionStep.step_key == step_key,
+                )
+                .with_for_update()
+            )
+
+            step = step_result.scalar_one_or_none()
+
+            if step is not None:
+                if step.status != "completed":
+                    raise RuntimeError(
+                        "Unexpected incomplete checkpoint found."
+                    )
+
+                if step.input_data != input_data:
+                    raise ValueError(
+                        "An existing checkpoint has different input data."
+                    )
+
+                return dict(step.output_data)
+
+            step = ResearchExecutionStep(
+                job_id=job_id,
+                step_type=step_type,
+                step_key=step_key,
+                status="completed",
+                input_data=input_data,
+                output_data=output_data,
+                worker_id=worker_id,
+                fencing_token=fencing_token,
+                created_at=now,
+                updated_at=now,
+            )
+
+            db.add(step)
+
+            return dict(output_data)
+
+
+async def get_execution_step_statuses(
+    job_id: int,
+) -> list[dict[str, Any]]:
+    """Return checkpoint metadata for diagnostics and tests."""
+
+    async with SessionLocal() as db:
+        result = await db.execute(
+            select(ResearchExecutionStep)
+            .where(
+                ResearchExecutionStep.job_id == job_id
+            )
+            .order_by(
+                ResearchExecutionStep.step_type,
+                ResearchExecutionStep.step_key,
+            )
+        )
+
+        return [
+            {
+                "step_type": step.step_type,
+                "step_key": step.step_key,
+                "status": step.status,
+                "worker_id": step.worker_id,
+                "fencing_token": step.fencing_token,
+                "updated_at": step.updated_at.isoformat(),
+            }
+            for step in result.scalars().all()
+        ]
+
+
+async def get_research_execution_progress(
+    job_id: int,
+) -> dict[str, Any]:
+
+
+    async with SessionLocal() as db:
+        result = await db.execute(
+            select(ResearchExecutionStep).where(
+                ResearchExecutionStep.job_id == job_id,
+                ResearchExecutionStep.status == "completed",
+            )
+        )
+
+        steps = result.scalars().all()
+
+    search_results = {}
+    final_report = None
+    final_report_input = None
+
+    for step in steps:
+        if step.step_type == "search":
+            search_results[int(step.step_key)] = dict(
+                step.output_data
+            )
+
+        elif (
+            step.step_type == "report"
+            and step.step_key == "final"
+        ):
+            final_report = dict(step.output_data)
+            final_report_input = dict(step.input_data)
+
+    return {
+        "search_results": search_results,
+        "final_report": final_report,
+        "final_report_input": final_report_input,
+    }

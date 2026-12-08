@@ -46,12 +46,24 @@ class PlannerDecision(BaseModel):
     message: str = ""
 
 
+from pydantic import BaseModel, Field
+
+
 class ReportData(BaseModel):
-    short_summary: str
-    markdown_report: str
-    follow_up_questions: list[str] = Field(default_factory=list)
+    short_summary: str = Field(
+        ...,
+        description="A concise summary of the research report.",
+    )
 
+    markdown_report: str = Field(
+        ...,
+        description="The complete research report in Markdown format.",
+    )
 
+    follow_up_questions: list[str] = Field(
+        default_factory=list,
+        description="Optional follow-up questions related to the research.",
+    )
 class WorkflowResult(BaseModel):
     status: WorkflowStatus = "running"
     clarifying_questions: list[str] = Field(default_factory=list)

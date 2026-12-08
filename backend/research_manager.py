@@ -1,9 +1,12 @@
-
 import json
 
 from agents import Agent, Runner, RunContextWrapper, function_tool
 
 from backend.config import settings
+from backend.database import (
+    get_completed_execution_step,
+    save_execution_step,
+)
 from backend.schemas import (
     PlannerDecision,
     ReportData,
@@ -46,16 +49,17 @@ async def execute_approved_search(
     reason: str,
 ) -> str:
     """
-    Execute a search only if its ID and query were approved
-    by the user and validated by the backend.
+    Execute an approved search or reuse its saved checkpoint.
     """
 
     approved = ctx.context.get("approved_searches", [])
 
     approved_by_id = {
-        item["id"]: item
+        int(item["id"]): item
         for item in approved
     }
+
+    search_id = int(search_id)
 
     if search_id not in approved_by_id:
         raise PermissionError(
@@ -69,15 +73,73 @@ async def execute_approved_search(
             "Search query does not match the approved query."
         )
 
-    completed_ids = ctx.context.setdefault(
-        "completed_search_ids",
+    job_id = ctx.context["_job_id"]
+    worker_id = ctx.context["_worker_id"]
+    fencing_token = ctx.context["_fencing_token"]
+
+    # --------------------------------------------------
+    # 1. Check whether this result is already in memory
+    # --------------------------------------------------
+
+    results = ctx.context.setdefault(
+        "search_results",
         [],
     )
 
-    if search_id in completed_ids:
-        raise PermissionError(
-            f"Search {search_id} has already been executed."
+    existing_result = next(
+        (
+            item for item in results
+            if int(item["search_id"]) == search_id
+        ),
+        None,
+    )
+
+    if existing_result is not None:
+        return SearchResult.model_validate(
+            existing_result
+        ).model_dump_json()
+
+    # --------------------------------------------------
+    # 2. Check the database checkpoint
+    # --------------------------------------------------
+
+    checkpoint = await get_completed_execution_step(
+        job_id=job_id,
+        step_type="search",
+        step_key=str(search_id),
+    )
+
+    if checkpoint is not None:
+
+        search_result = SearchResult.model_validate(
+            checkpoint
         )
+
+        if search_result.search_id != search_id:
+            raise ValueError(
+                "Saved checkpoint has an unexpected search ID."
+            )
+
+        if search_result.query != authorized["query"]:
+            raise ValueError(
+                "Saved checkpoint query does not match approval."
+            )
+
+        results.append(search_result.model_dump())
+
+        completed_ids = ctx.context.setdefault(
+            "completed_search_ids",
+            [],
+        )
+
+        if search_id not in completed_ids:
+            completed_ids.append(search_id)
+
+        return search_result.model_dump_json()
+
+    # --------------------------------------------------
+    # 3. No checkpoint exists: execute Search Agent
+    # --------------------------------------------------
 
     search_input = json.dumps({
         "search_id": search_id,
@@ -101,7 +163,7 @@ async def execute_approved_search(
     if not isinstance(search_result, SearchResult):
         search_result = SearchResult.model_validate(
             search_result
-        )  
+        )
 
     if search_result.search_id != search_id:
         raise ValueError(
@@ -113,14 +175,43 @@ async def execute_approved_search(
             "Search Agent returned an unexpected query."
         )
 
-    ctx.context.setdefault(
-        "search_results",
-        [],
-    ).append(search_result.model_dump())
+    # --------------------------------------------------
+    # 4. Save the result immediately
+    # --------------------------------------------------
 
-    completed_ids.append(search_id)
+    saved_result = await save_execution_step(
+        job_id=job_id,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        step_type="search",
+        step_key=str(search_id),
+        input_data={
+            "search_id": search_id,
+            "query": authorized["query"],
+            "reason": authorized["reason"],
+        },
+        output_data=search_result.model_dump(),
+    )
+
+    # save_execution_step returns the saved output dictionary.
+    # Validate that returned value rather than assuming our
+    # newly generated result was the one persisted.
+    search_result = SearchResult.model_validate(
+        saved_result
+    )
+
+    results.append(search_result.model_dump())
+
+    completed_ids = ctx.context.setdefault(
+        "completed_search_ids",
+        [],
+    )
+
+    if search_id not in completed_ids:
+        completed_ids.append(search_id)
 
     return search_result.model_dump_json()
+
 
 
 @function_tool
@@ -128,19 +219,19 @@ async def write_research_report(
     ctx: RunContextWrapper[dict],
 ) -> str:
     """
-    Write a report using all approved search results.
+    Reuse a completed report or generate and checkpoint a new one.
     """
 
     approved = ctx.context.get("approved_searches", [])
     results = ctx.context.get("search_results", [])
 
     approved_ids = {
-        item["id"]
+        int(item["id"])
         for item in approved
     }
 
     completed_ids = {
-        item["search_id"]
+        int(item["search_id"])
         for item in results
     }
 
@@ -148,6 +239,45 @@ async def write_research_report(
         raise PermissionError(
             "Not all approved searches have been completed."
         )
+
+    job_id = ctx.context["_job_id"]
+    worker_id = ctx.context["_worker_id"]
+    fencing_token = ctx.context["_fencing_token"]
+
+    report_input = {
+        "original_topic": ctx.context["original_topic"],
+        "approved_search_ids": sorted(approved_ids),
+    }
+
+    # --------------------------------------------------
+    # 1. Check for an existing report checkpoint
+    # --------------------------------------------------
+
+    checkpoint = await get_completed_execution_step(
+        job_id=job_id,
+        step_type="report",
+        step_key="final",
+    )
+
+    if checkpoint is not None:
+
+        report = ReportData.model_validate(checkpoint)
+
+        if (
+            not report.short_summary.strip()
+            or not report.markdown_report.strip()
+        ):
+            raise ValueError(
+                "Saved report checkpoint is incomplete."
+            )
+
+        ctx.context["report_data"] = report.model_dump()
+
+        return report.model_dump_json()
+
+    # --------------------------------------------------
+    # 2. Generate report only when checkpoint is missing
+    # --------------------------------------------------
 
     writer_input = json.dumps({
         "original_topic": ctx.context["original_topic"],
@@ -161,16 +291,44 @@ async def write_research_report(
     )
 
     if result.final_output is None:
-        raise ValueError("Writer Agent returned no report.")
+        raise ValueError(
+            "Writer Agent returned no report."
+        )
 
     report = result.final_output
 
     if not isinstance(report, ReportData):
         report = ReportData.model_validate(report)
 
+    if (
+        not report.short_summary.strip()
+        or not report.markdown_report.strip()
+    ):
+        raise ValueError(
+            "Writer Agent generated an incomplete report."
+        )
+
+    # --------------------------------------------------
+    # 3. Persist report immediately
+    # --------------------------------------------------
+
+    saved_report = await save_execution_step(
+        job_id=job_id,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        step_type="report",
+        step_key="final",
+        input_data=report_input,
+        output_data=report.model_dump(),
+    )
+
+    report = ReportData.model_validate(saved_report)
+
     ctx.context["report_data"] = report.model_dump()
 
     return report.model_dump_json()
+
+
 
 
 @function_tool
@@ -269,15 +427,29 @@ APPROVED SEARCH EXECUTION
 
 For action selection:
 
-1. Read approved_searches from trusted application context.
-2. Call execute_approved_search for every approved search.
-3. Do not change search IDs.
-4. Do not change queries.
-5. Do not add searches.
-6. Do not skip approved searches.
-7. Never attempt to execute a search not in approved_searches.
-8. After all approved searches finish, call
+1. Read approved_searches from the trusted application context.
+
+2. Read completed_search_ids and search_results from the
+   application context.
+
+3. Search IDs in completed_search_ids already have durable
+   results from a previous execution.
+
+4. Do not execute completed searches again.
+
+5. For every approved search that is not in
+   completed_search_ids, call execute_approved_search.
+
+6. Never modify approved search IDs or queries.
+
+7. Never add unapproved searches.
+
+8. After all approved searches have results, call
    write_research_report.
+
+9. The backend tools check the database before executing
+   searches or generating reports. If a completed checkpoint
+   exists, its saved result will be reused.
 
 Then call request_email_input.
 
@@ -287,7 +459,6 @@ Return WorkflowResult with:
 - markdown_report
 - follow_up_questions
 - email_status not_requested
-
 ==================================================
 EMAIL DELIVERY
 ==================================================
